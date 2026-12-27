@@ -88,7 +88,8 @@ export default class OpenRig extends View {
     this.part = p.part ?? "needs";
     this.base = p.daemon ?? "http://127.0.0.1:7433";
     this.person = p.person ?? null;
-    this.me = this.person ? `${this.person}@external` : null;
+    // Core 0.8.x people are already full addresses (pat@external); 0.7.x used a bare name (pat).
+    this.me = this.person ? (this.person.includes("@") ? this.person : `${this.person}@external`) : null;
     this.personName = p.personName ?? this.person ?? "you";
     this.d = { ok: null, err: null, rigs: [], nodes: [], asks: [], rows: [], done: [], bodies: {}, at: null };
     this.filter = "all";
