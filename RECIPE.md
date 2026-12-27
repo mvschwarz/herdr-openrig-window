@@ -43,7 +43,7 @@ Your OpenRig agent team in the Herdr window. A left rail switches between **Need
   - **It uses** gpui-kit `div`/`svg`; gpui-base `v_flex`/`h_flex`/`InputState`/`Input`; and herdr `props`, `theme`, `run`, `layout`, `spaces`, `setBadge`, `setWindowTitle`, `notify`, `playSound`, `checking`.
   - **Commands:** `layout.select`, `tab.select`, `tab.new`, `space.new`.
   - **Network:** it **reaches the network** (only the daemon URL in props). Reads: `/api/ps`, `/api/rigs/:id/nodes`, `/api/attention?view=<person>&kind=action`, `/api/queue/:id`, `/api/queue/list`. Its one write is `POST /api/mission-control/action`.
-  - **It runs programs** only as Herdr terminals (`sh -c "exec <tmux attach>"`). It doesn't `exec`.
+  - **It runs programs** as Herdr terminals (`sh -c "exec <tmux attach>"`), and runs `rig host list`, `rig ps --host` and `rig queue list --host` with Herdr's `exec` to read other machines, and `rig queue update --host` to answer there.
 - **Icons:** Lucide (`bell`, `bot`, `list-checks`, `terminal`, `chevron-right`, `x`) and OpenRig's app icon and wordmark, in `mods/openrig/icons/`.
 
 ## Watch out
@@ -51,7 +51,7 @@ Your OpenRig agent team in the Herdr window. A left rail switches between **Need
 - **Answer inputs (`InputState`)** must be made in `init` or in an event or timer handler, never in `render`. The mod makes one per ask on each poll.
 - **Long lines don't truncate** inside a scrolling column; the mod clips text itself (90 and 105 characters).
 - **A fresh Herdr home shows the welcome tour** over any layout until the person clicks through it.
-- **It needs an OpenRig daemon** (0.7.32 tested) at the props URL, and a registered OpenRig person for Needs you. Without a person, Needs you says so.
+- **It needs an OpenRig daemon** (Core 0.8.2 and 0.8.4 tested; 0.7.32 earlier) at the props URL, and a registered OpenRig person for Needs you, given as a full address on 0.8.x (`pat@external`; a bare 0.7.x name still works). Without a person, Needs you says so.
 - **Terminals open through the agent's own tmux attach,** on the machine the daemon runs on. Agents attached from Rex or Herdr have no tmux session here, so they don't open.
 
 ## Done when

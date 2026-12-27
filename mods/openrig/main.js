@@ -1,18 +1,33 @@
+// SPDX-License-Identifier: Apache-2.0
+// OpenRig window for the Herdr app, version 0.5.2. Tested with herdr-app 0.1.21 and OpenRig Core 0.8.2 and 0.8.4.
 // OpenRig in the Herdr app: Needs you, Agents, Work and Terminals, drawn natively from the local OpenRig daemon.
 // One mod, several parts: layouts/openrig.json places a copy per part with props { part, daemon, person, personName }.
 //
 // Reads:  /api/ps, /api/rigs/:id/nodes, /api/attention?view=<person>&kind=action, /api/queue/:id, /api/queue/list.
+//         Agents also lists seats on the daemon's other machines, through the rig CLI (herdr's exec, so the CLI's own sign-in
+//         is used and the mod never holds a token): `rig host list --json` every 5 min, `rig ps --nodes --host <id> -A --json`
+//         per host every 30 s at most, 8 s each. props.rig names the rig command if it isn't on the app's PATH.
+//         Needs you also lists the person's open asks on those machines the same way: `rig queue list --host <id>
+//         --destination <person> --state pending,in-progress --full -o json`.
 // Writes: only POST /api/mission-control/action (the daemon's answer/approve route): a choice (questionId + optionId),
 //         the person's own words (decision), or approve, with expectedRevision and an operationId, as Studio does.
+//         An ask on another machine is answered through the CLI as the person: `rig queue update <id> --host <id>
+//         --expect-state <state read> --state done --closure-reason no-follow-on --resolution "<who> answered …: <words>"`.
+//         The CLI has no remote structured answer yet, so the asker reads the answer as the row's resolution.
 // Terminals: a seat opens in one click as a Herdr tab in the "OpenRig" space, running the seat's own tmux attach.
 // OpenRig Inc. Licensed under Apache-2.0.
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { props, theme, run, layout, spaces, setBadge, setWindowTitle, notify, checking, playSound, nextCommand } from "herdr";
+import { props, theme, run, exec, layout, spaces, setBadge, setWindowTitle, notify, checking, playSound, nextCommand } from "herdr";
 
 const POLL_MS = 2500;
 const MONO = "Menlo";
 const FILTER_AT = 10;  // Work and Agents show filters only from this many items (as Studio does)
+const REMOTE_MS = 30000, HOSTS_MS = 300000, REMOTE_WAIT_MS = 8000;  // other machines: read at most this often, wait this long
+const REMOTE_ANSWER_MS = 20000;
+// Needs you: a card that leaves keeps its place this long as a line you can't click, and clicks are ignored this long after
+// any card moves, so a click never lands on a different ask than the one the person was reading.
+const GONE_MS = 5000, SETTLE_MS = 1000;  // an answer to another machine: wait this long before calling it not confirmed
 
 // ---------- small helpers ----------
 function find(node, id) {
@@ -40,6 +55,23 @@ async function getJson(base, path) {
   const r = await fetch(base + path);
   if (!r.ok) throw new Error(`${path} answered ${r.status}`);
   return r.json();
+}
+// Run the rig CLI through Herdr's exec and parse its JSON. exec's timeout ends a host that doesn't answer (Herdr has no setTimeout).
+async function rigJson(bin, args, ms) {
+  let r;
+  try { r = await exec(bin, args, { timeout: ms }); }
+  catch (e) { throw new Error(/took longer|time/i.test(String(e?.message ?? e)) ? `no answer in ${ms / 1000} s` : String(e?.message ?? e)); }
+  const out = typeof r === "string" ? r : String(r?.stdout ?? r?.output ?? "");
+  const code = typeof r === "object" && r ? (r.code ?? r.exitCode ?? r.status ?? 0) : 0;
+  let j = null; try { j = JSON.parse(out); } catch { /* not JSON: report the first line below */ }
+  // rig's refusals: {ok:false, error:{code, outcome, message}} or {error:"<code>", message} with a failing exit.
+  if (j && (j.ok === false || (code !== 0 && code !== 3 && j.error))) {
+    const o = j.error && typeof j.error === "object" ? j.error : { code: j.error ?? j.failedStep ?? "refused", message: j.message };
+    throw Object.assign(new Error(clip([o.code, o.message].filter(Boolean).map((x) => String(x).split("\n")[0]).join(": "), 200)), { code: o.code, outcome: o.outcome });
+  }
+  if (j && (code === 0 || code === 3)) return j;   // 3: some of that host's rigs couldn't be read; the rest is shown
+  const why = (out + "\n" + String(r?.stderr ?? "")).split("\n").map((l) => l.trim()).find(Boolean);
+  throw new Error(r?.timedOut || r?.killed ? `no answer in ${ms / 1000} s` : clip(why ?? `rig exited ${code}`, 120));
 }
 const list = (j) => (Array.isArray(j) ? j : Array.isArray(j?.items) ? j.items : []);
 const opId = () => `herdr-${Date.now().toString(36)}-${Math.floor(Math.random() * 1e9).toString(36)}`;
@@ -86,6 +118,7 @@ export default class OpenRig extends View {
   init(_p, cx) {
     const p = props() ?? {};
     this.part = p.part ?? "needs";
+    this.rigBin = p.rig ?? null;  // the rig command; found once through a login shell when not set
     this.base = p.daemon ?? "http://127.0.0.1:7433";
     this.person = p.person ?? null;
     // Core 0.8.x people are already full addresses (pat@external); 0.7.x used a bare name (pat).
@@ -98,6 +131,8 @@ export default class OpenRig extends View {
     this.inputs = {};      // qid -> { state, text, typing }
     this.seen = null;      // ask ids already announced (rail only)
     this.sel = 0;          // keyboard selection (Needs you cards, Agents rows)
+    this.hosts = []; this.hostsAt = 0; this.remote = {}; this.remoteAt = 0;  // other machines (Agents and Needs you)
+    this.slots = {}; this.movedAt = 0;   // Needs you: last drawn order of cards, and when it last changed (see steady)
     if (checking()) return;
     // Keyboard commands (keys.json binds them): openrig.next, openrig.prev, openrig.pick (answer the selected ask with its
     // recommended option, or Approve), openrig.open (open the selected agent's terminal). Each copy acts only when its place shows.
@@ -119,7 +154,7 @@ export default class OpenRig extends View {
     if (this.inputs[qid]) return;
     const box = { state: InputState.new({ placeholder: "Or answer in your own words…" }), text: "", typing: false };
     box.state.on("change", (_e, cx) => { box.text = box.state.value(); cx.notify(); });
-    box.state.on("submit", (_e, cx) => { const a = this.d.asks.find((x) => x.qid === qid); if (a && box.text.trim()) this.answer(a, { decision: box.text.trim() }, box.text.trim(), cx); });
+    box.state.on("submit", (_e, cx) => { const a = [...this.d.asks, ...this.remoteAsks()].find((x) => x.qid === qid); if (a && box.text.trim()) this.answer(a, { decision: box.text.trim() }, box.text.trim(), cx); });
     box.state.on("focus", (_e, cx) => { box.typing = true; cx.notify(); });
     box.state.on("blur", (_e, cx) => { box.typing = false; cx.notify(); });
     this.inputs[qid] = box;
@@ -138,7 +173,7 @@ export default class OpenRig extends View {
     if (cmd === "next") this.sel = (this.sel + 1) % items.length;
     else if (cmd === "prev") this.sel = (this.sel - 1 + items.length) % items.length;
     const it = items[Math.min(this.sel, items.length - 1)];
-    if (cmd === "pick" && this.part === "needs") {
+    if (cmd === "pick" && this.part === "needs" && Date.now() - this.movedAt >= SETTLE_MS) {
       const q = (it.humanQuestions ?? [])[0];
       const rec = q && ((q.options ?? []).find((o) => o.recommended) ?? (q.options ?? [])[0]);
       if (rec) this.answer(it, { questionId: q.id, optionId: rec.id }, rec.label, cx);
@@ -148,7 +183,7 @@ export default class OpenRig extends View {
   }
 
   refresh(cx) {
-    if (this.part === "needs") for (const a of this.d.asks) this.makeInput(a.qid);
+    if (this.part === "needs") for (const a of [...this.d.asks, ...this.remoteAsks()]) this.makeInput(a.qid);
     if (this.busy) return;
     this.busy = true;
     cx.spawn(async (cx) => {
@@ -174,12 +209,58 @@ export default class OpenRig extends View {
         if (need.includes("done")) this.d.done = list(await getJson(this.base, "/api/queue/list?state=done&limit=12&sort=updated")).filter((r) => !isSystemRow(r));
         this.d.ok = true; this.d.err = null; this.d.at = Date.now();
         if (this.part === "rail") this.announce();
+        if (this.part === "agents" || (this.part === "needs" && this.me)) this.readRemote(cx);
       } catch (e) {
         this.d.ok = false; this.d.err = String(e?.message ?? e);
       } finally {
         this.busy = false;
         cx.notify();
       }
+    });
+  }
+
+  // Agents only: seats on the other machines this daemon knows. Each host keeps its last answer and when it came; a host that
+  // stops answering is shown as not reachable since then, with no seats, so old states never pass for live ones.
+  readRemote(cx) {
+    if (this.remoteBusy || Date.now() < this.remoteAt) return;
+    this.remoteBusy = true; this.remoteAt = Date.now() + REMOTE_MS;
+    cx.spawn(async (cx) => {
+      try {
+        if (!this.rigBin) {   // an app started from Finder may lack the shell's PATH
+          const r = await exec("/bin/sh", ["-lc", "command -v rig"], { timeout: 10000 }).catch(() => null);
+          this.rigBin = String(typeof r === "string" ? r : r?.stdout ?? r?.output ?? "").trim().split("\n")[0] || "rig";
+        }
+        if (Date.now() >= this.hostsAt) {
+          try { this.hosts = list(await rigJson(this.rigBin, ["host", "list", "--json"], 20000)); this.hostsAt = Date.now() + HOSTS_MS; }
+          catch (e) { this.hostsErr = String(e?.message ?? e); }   // keep the hosts we know; try again next round
+        }
+        await Promise.all(this.hosts.map(async (h) => {
+          const was = this.remote[h.id] ?? {};
+          const r = { id: h.id, at: was.at, count: was.count, nodes: [], asks: [] };
+          // A host that refused is asked again only with the host list, not every 30 s.
+          if (was.refused && Date.now() < was.retryAt) { this.remote[h.id] = was; return; }
+          try {
+            if (this.part === "needs") {   // the person's open rows there; each card answers through the CLI
+              const j = await rigJson(this.rigBin, ["queue", "list", "--host", h.id, "--destination", this.me, "--state", "pending,in-progress", "--full", "-o", "json"], REMOTE_WAIT_MS);
+              r.asks = list(j).filter((x) => x.destinationSession === this.me && !isSystemRow(x))
+                .map((x) => ({ ...x, rid: x.qitemId, qid: `${h.id}~${x.qitemId}`, host: h.id, asker: x.sourceSession, at: x.tsCreated }));
+              r.count = r.asks.length;
+            } else {
+              const j = await rigJson(this.rigBin, ["ps", "--nodes", "--host", h.id, "-A", "--json"], REMOTE_WAIT_MS);
+              r.nodes = (Array.isArray(j) ? j : list(j?.nodes ?? j)).map((n) => ({ ...n, host: h.id }));
+              r.count = r.nodes.length;
+            }
+            r.at = Date.now();
+          } catch (e) {
+            r.down = String(e?.message ?? e);
+            // Refused (the host answered no) is asked again only with the host list; anything else is "not reachable".
+            if (/route_not_allowed|\b40[13]\b|forbidden|unauthori[sz]ed|unknown host/i.test(r.down)) { r.refused = true; r.retryAt = Date.now() + HOSTS_MS; }
+          }
+          this.remote[h.id] = r;
+        }));
+        for (const id of Object.keys(this.remote)) if (!this.hosts.some((h) => h.id === id)) delete this.remote[id];
+      } catch (e) { this.hostsErr = String(e?.message ?? e); }
+      finally { this.remoteBusy = false; cx.notify(); }
     });
   }
 
@@ -198,6 +279,7 @@ export default class OpenRig extends View {
 
   // Record an answer: a choice, the person's own words, or an approval. The card keeps its outcome in place.
   answer(a, args, words, cx) {
+    if (a.host) return this.answerRemote(a, args, words, cx);
     if (this.outcome[a.qid]?.kind === "sending") return;
     this.outcome[a.qid] = { kind: "sending", words };
     cx.notify();
@@ -222,6 +304,55 @@ export default class OpenRig extends View {
     });
   }
 
+  // Needs you only: the person's open asks on other machines, as last read.
+  remoteAsks() { return Object.values(this.remote).flatMap((h) => h.asks ?? []); }
+
+  // Answer an ask on another machine through the rig CLI, as the person (the CLI's sign-in to that host; no token here).
+  // The outcome says what is known: sent (the host shows the ask done), refused (with the host's words), not reachable
+  // (nothing was taken), or not confirmed (no answer in time: it may have landed, so the card says to check first).
+  answerRemote(a, args, words, cx) {
+    if (this.outcome[a.qid]?.kind === "sending") return;
+    this.outcome[a.qid] = { kind: "sending", words };
+    cx.notify();
+    cx.spawn(async (cx) => {
+      const choice = args.optionId ? ` (question ${args.questionId}, option ${args.optionId})` : "";
+      const resolution = `${this.personName} (${this.me}) answered from the Herdr window: ${words}${choice}`;
+      // Outside any seat: drop a terminal's seat identity, then act as the person.
+      const argv = ["-u", "TMUX", "-u", "TMUX_PANE", "-u", "OPENRIG_NODE", "-u", "OPENRIG_NODE_ID", "-u", "OPENRIG_AGENT_LOGICAL_ID",
+        `OPENRIG_SESSION_NAME=${this.me}`, this.rigBin ?? "rig", "queue", "update", a.rid, "--host", a.host,
+        "--expect-state", String(a.state ?? "pending"), "--state", "done", "--closure-reason", "no-follow-on", "--resolution", resolution, "--json"];
+      try {
+        const j = await rigJson("/usr/bin/env", argv, REMOTE_ANSWER_MS);
+        if (j?.state === "done") {
+          this.outcome[a.qid] = { kind: "recorded", words, at: Date.now(), summary: a.summary, asker: a.asker, askedAt: a.at, decide: (a.humanQuestions ?? []).length > 0, host: a.host };
+          this.history.unshift({ qid: a.qid, summary: a.summary, words, asker: a.asker, at: Date.now(), host: a.host });
+          if (this.inputs[a.qid]) { this.inputs[a.qid].state.set_value(""); this.inputs[a.qid].text = ""; }
+        } else this.outcome[a.qid] = { kind: "failed", words, why: `Not confirmed: ${a.host} answered but doesn't show the ask done (${clip(String(j?.state ?? "no state"), 40)}). Check this card before answering again.` };
+      } catch (e) {
+        const m = String(e?.message ?? e);
+        this.outcome[a.qid] = { kind: "failed", words, why:
+          /^no answer in/.test(m) || e?.outcome === "unknown" ? `Not confirmed: ${a.host} didn't answer in ${REMOTE_ANSWER_MS / 1000} s, so the answer may or may not have landed. Check this card at the next read before answering again.`
+          : /unreachable|ECONNREFUSED|ECONNRESET|EHOSTUNREACH|ENOTFOUND|fetch failed|did not respond|not reachable|socket/i.test(m) ? `Not reachable: ${a.host} didn't take the answer; nothing was recorded. (${clip(m, 140)})`
+          : `Refused by ${a.host}: ${clip(m, 160)}. Nothing was recorded.` };
+      }
+      this.remoteAt = 0;   // read that machine again at the next refresh
+      cx.notify();
+      this.refresh(cx);
+    });
+  }
+
+  // Needs you: hold the cards still. A card whose ask went away (answered or withdrawn elsewhere, or its machine stopped
+  // answering) stays in its place for GONE_MS as a line that can't be clicked; any change of order starts SETTLE_MS.
+  steady(key, items) {
+    const now = Date.now(), prev = this.slots[key] ?? [], ids = new Set(items.map((a) => a.qid)), pos = new Map(prev.map((p, i) => [p.qid, i]));
+    // Cards already drawn keep their order (an answered card stays where it was); new ones join at the end.
+    const out = [...items.filter((a) => pos.has(a.qid)).sort((x, y) => pos.get(x.qid) - pos.get(y.qid)), ...items.filter((a) => !pos.has(a.qid))];
+    prev.forEach((p, i) => { if (!ids.has(p.qid) && (p.goneAt ??= now) > now - GONE_MS) out.splice(Math.min(i, out.length), 0, { ...p, gone: true }); });
+    if (out.map((a) => a.qid).join("|") !== prev.map((a) => a.qid).join("|")) this.movedAt = now;
+    this.slots[key] = out.map((a) => (a.gone ? a : { ...a, body: a.host ? a.body : this.d.bodies[a.qid] }));
+    return out;
+  }
+
   // ---------- shared pieces ----------
   // People read names, not handles: "pat@external answered" shows as "Pat answered".
   names(s) { return String(s).replace(/\b([\w.-]+)@external\b/g, (m, id) => (m === this.me ? this.personName : id)); }
@@ -235,7 +366,7 @@ export default class OpenRig extends View {
       .when(!primary, (el) => el.border(1).border_color(t.border).text_color(t.foreground).hover((s) => s.bg(t.raised)))
       .when(Boolean(disabled), (el) => el.opacity(0.5))
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-      .on_click((e, cx) => { if (!disabled) onClick(e, cx); })
+      .on_click((e, cx) => { if (!disabled && Date.now() - this.movedAt >= SETTLE_MS) onClick(e, cx); })
       .child(text);
   }
   navItem(id, text, count, active, t, onClick) {
@@ -314,46 +445,51 @@ export default class OpenRig extends View {
 
   // ---------- Needs you ----------
   card(a, t) {
+    // A held card (its ask went away elsewhere) is drawn as it was, at the same height, with nothing to click.
+    const gone = Boolean(a.gone);
     const qs = Array.isArray(a.humanQuestions) ? a.humanQuestions : [];
     const decide = qs.length > 0 || Boolean(a.wasDecide);
-    const o = this.outcome[a.qid];
-    const body = plain(this.d.bodies[a.qid] ?? "");
+    const o = gone ? null : this.outcome[a.qid];
+    const body = plain(a.host || gone ? a.body ?? "" : this.d.bodies[a.qid] ?? "");
     const head = h_flex().gap(8).items_center()
       .child(this.tag(decide ? "Decide" : "To do", decide ? t.blocked : t.muted))
-      .child(div().text_size(13.5).text_color(t.muted).child(`${short(a.asker)} asked you · ${ago(a.at)}`));
+      .child(div().text_size(13.5).text_color(t.muted).child(`${short(a.asker)}${a.host ? ` on ${a.host}` : ""} asked you · ${ago(a.at)}`));
     const selected = this.d.asks.indexOf(a) === Math.min(this.sel, this.d.asks.length - 1);
-    const card = v_flex().id(`card-${a.qid}`).p(16).gap(8).rounded(8).bg(t.surface).border(1).border_color(o?.kind === "recorded" ? t.done : selected ? t.accent : t.border)
+    const card = v_flex().id(`${gone ? "gone" : "card"}-${a.qid}`).p(16).gap(8).when(gone, (el) => el.opacity(0.5)).rounded(8).bg(t.surface).border(1).border_color(o?.kind === "recorded" ? t.done : selected ? t.accent : t.border)
       .child(head)
       .child(div().text_size(17).font_weight(500).text_color(t.foreground).child(a.summary ?? a.qid))
       .when(qs.length > 0 && qs[0].question && qs[0].question !== a.summary, (el) => el.child(div().text_size(14.5).text_color(t.foreground).child(qs[0].question)))
       .when(Boolean(body) && body !== a.summary, (el) => el.child(div().text_size(14).text_color(t.muted).child(body)));
     if (o?.kind === "recorded") {
-      return card.child(h_flex().gap(8).items_center().child(this.tag("Answered", t.done)).child(div().text_size(14).text_color(t.foreground).child(`${o.words} · ${ago(o.at)}. ${short(a.asker)} carries on.`)));
+      return card.child(h_flex().gap(8).items_center().child(this.tag("Answered", t.done)).child(div().text_size(14).text_color(t.foreground)
+        .child(a.host ? `${o.words} · sent to ${a.host} ${ago(o.at)}. ${short(a.asker)} reads it there.` : `${o.words} · ${ago(o.at)}. ${short(a.asker)} carries on.`)));
     }
-    const sending = o?.kind === "sending";
+    const sending = o?.kind === "sending" || gone;
     const actions = [];
     if (decide) {
       const q = qs.find((x) => a.humanAnswers?.[x.id] === undefined) ?? qs[0];
-      const opts = [...(q.options ?? [])].sort((x, y) => Number(Boolean(y.recommended)) - Number(Boolean(x.recommended)));
+      const opts = [...(q?.options ?? [])].sort((x, y) => Number(Boolean(y.recommended)) - Number(Boolean(x.recommended)));
       for (const op of opts) actions.push(this.button(`ans-${a.qid}-${q.id}-${op.id}`, op.recommended ? `${op.label} (recommended)` : op.label, t, Boolean(op.recommended), (_e, cx) => this.answer(a, { questionId: q.id, optionId: op.id }, op.label, cx), sending));
     } else if (a.answer?.verb === "approve") actions.push(this.button(`ok-${a.qid}`, "Approve", t, true, (_e, cx) => this.answer(a, { approve: true }, "Approved", cx), sending));
     card.child(h_flex().gap(8).flex_wrap().children(actions));
-    const box = this.input(a.qid);
-    if (box) {
+    const box = gone ? null : this.input(a.qid);
+    if (gone) card.child(div().h(32).flex().items_center().text_size(14).font_weight(600).text_color(t.muted)
+      .child(`Answered or withdrawn elsewhere${a.host ? ` (on ${a.host})` : ""}: nothing to do here`));
+    else if (box) {
       card.child(h_flex().gap(8).items_center()
         .child(div().id(`own-${a.qid}`).flex_1().min_w(0).h(32).px(10).flex().items_center().rounded(6).border(1).border_color(box.typing ? t.accent : t.border).cursor_text()
           .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
           .child(Input.new(box.state).h_full().text_size(13.5).text_color(t.foreground)))
         .child(this.button(`send-${a.qid}`, "Send", t, false, (_e, cx) => { if (box.text.trim()) this.answer(a, { decision: box.text.trim() }, box.text.trim(), cx); }, sending || !box.text.trim())));
     }
-    if (sending) card.child(div().text_size(13).text_color(t.dim).child("Sending…"));
+    if (sending && !gone) card.child(div().text_size(13).text_color(t.dim).child(a.host ? `Sending to ${a.host}…` : "Sending…"));
     if (o?.kind === "failed") card.child(div().text_size(13).text_color(t.blocked).child(o.why));
     return card;
   }
 
   needs(t) {
     const showHistory = this.filter === "history";
-    const recordedHere = Object.entries(this.outcome).filter(([qid, o]) => o.kind === "recorded" && !this.d.asks.some((a) => a.qid === qid) && Date.now() - o.at < 120000)
+    const recordedHere = Object.entries(this.outcome).filter(([qid, o]) => o.kind === "recorded" && !o.host && !this.d.asks.some((a) => a.qid === qid) && Date.now() - o.at < 120000)
       .map(([qid, o]) => ({ qid, summary: o.summary, asker: o.asker, at: o.askedAt, humanQuestions: [], wasDecide: o.decide }));
     const sub = [
       this.label("NEEDS YOU", t).mb(8),
@@ -363,22 +499,38 @@ export default class OpenRig extends View {
     if (!this.person) return this.page(sub, "Needs you", "", [this.empty("This window doesn't know who you are in OpenRig yet. Reinstall with: sh install.sh --person <your OpenRig person>", t)], t);
     if (showHistory) {
       const body = this.history.length ? this.history.map((d) => v_flex().p(16).gap(6).rounded(8).bg(t.surface).border(1).border_color(t.border)
-        .child(h_flex().gap(8).items_center().child(this.tag("Answered", t.done)).child(div().text_size(13.5).text_color(t.muted).child(`${short(d.asker)} asked · ${ago(d.at)}`)))
+        .child(h_flex().gap(8).items_center().child(this.tag("Answered", t.done)).child(div().text_size(13.5).text_color(t.muted).child(`${short(d.asker)}${d.host ? ` on ${d.host}` : ""} asked · ${ago(d.at)}`)))
         .child(div().text_size(16).font_weight(500).text_color(t.foreground).child(d.summary ?? d.qid))
         .child(div().text_size(14).text_color(t.muted).child(`You answered: ${d.words}`)))
         : [this.empty("Nothing answered from this window yet.", t)];
       return this.page(sub, "History", "What you answered here", body, t);
     }
-    const cards = [...recordedHere, ...this.d.asks].map((a) => this.card(a, t));
-    const n = this.d.asks.length;
-    return this.page(sub, "Needs you", n ? `${n} waiting on you` : "Nothing is waiting on you",
-      cards.length ? cards : [this.empty("Nothing needs you right now. When an agent asks you something, it shows here and in a notification.", t)], t);
+    const cards = this.steady("here", [...recordedHere, ...this.d.asks]).map((a) => this.card(a, t));
+    const n = this.d.asks.length, far = this.remoteAsks(), m = far.length;
+    const body = cards.length ? cards : [this.empty("Nothing needs you right now. When an agent asks you something, it shows here and in a notification.", t)];
+    const hosts = Object.values(this.remote);
+    if (hosts.length) {
+      // Each machine is said once: its asks, "nothing waiting", or why it can't be read. Old asks never pass for live ones.
+      const lines = [], farCards = [];
+      for (const h of hosts) {
+        const then = h.at ? `last read ${ago(h.at)}, ${h.count} waiting then` : "not read since this window opened";
+        const answered = Object.entries(this.outcome).filter(([qid, o]) => o.kind === "recorded" && o.host === h.id && !(h.asks ?? []).some((a) => a.qid === qid) && Date.now() - o.at < 120000)
+          .map(([qid, o]) => ({ qid, host: h.id, summary: o.summary, asker: o.asker, at: o.askedAt, humanQuestions: [], wasDecide: o.decide }));
+        const shown = this.steady(h.id, [...answered, ...(h.down ? [] : h.asks ?? [])]);
+        farCards.push(...shown.map((a) => this.card(a, t)));
+        if (h.down) lines.push(div().px(4).text_size(14).text_color(h.refused ? t.muted : t.blocked)
+          .child(h.refused ? `${h.id}: doesn't share its asks with this machine · ${then} (${h.down})` : `${h.id}: not reachable · ${then} (${h.down})`));
+        else if (!shown.length) lines.push(div().px(4).text_size(14).text_color(t.muted).child(`${h.id}: nothing waiting on you`));
+      }
+      body.push(this.section(`On other machines · read every 30 s, ${ago(this.remoteAt - REMOTE_MS) || "not yet"}`, t), ...farCards, ...lines);
+    }
+    return this.page(sub, "Needs you", n || m ? `${n} waiting on you${m ? ` here, ${m} on other machines` : ""}` : "Nothing is waiting on you", body, t);
   }
 
   // ---------- Agents ----------
   agentCard(n, s, work, asked, t, selected) {
     const external = n.attachmentType && n.attachmentType !== "tmux";
-    const canOpen = !external && s.key !== "stopped";
+    const canOpen = !external && !n.host && s.key !== "stopped";
     const preview = asked ? `Asked you ${asked} thing${asked === 1 ? "" : "s"}` : work ? `Working on: ${work.summary}` : n.runtime === "terminal" ? "A terminal seat." : "Ready. Ask it for anything.";
     return h_flex().id(`seat-${n.nodeId}`).px(16).py(12).gap(14).items_center().border_b(1).border_color(t.border).when(Boolean(selected), (el) => el.bg(t.raised))
       .when(canOpen, (el) => el.cursor_pointer().hover((st) => st.bg(t.raised)).on_click((_e, cx) => cx.spawn(async () => { await openSeat(n); })))
@@ -386,11 +538,11 @@ export default class OpenRig extends View {
       .child(v_flex().flex_1().min_w(0).gap(2)
         .child(h_flex().gap(10).items_baseline()
           .child(div().text_size(15).font_weight(600).text_color(t.foreground).child(short(n.canonicalSessionName)))
-          .child(div().text_size(13).text_color(t.muted).child(`${runtimeWord(n.runtime)} · ${n.rigName} · ${external ? "joined from Rex or Herdr" : "this Mac"}`)))
+          .child(div().text_size(13).text_color(t.muted).child(`${runtimeWord(n.runtime)} · ${n.rigName}${n.host ? "" : external ? " · joined from Rex or Herdr" : " · this Mac"}`)))
         .child(div().truncate().text_size(14).text_color(asked ? t.blocked : t.muted).child(preview)))
       .child(div().flex_none().w(130).text_size(14).text_color(s.key === "need" ? t.blocked : t.foreground).child(s.word))
       .child(h_flex().flex_none().w(120).gap(4).items_center().justify_end().text_size(13).text_color(t.dim)
-        .child(external ? "Runs elsewhere" : canOpen ? "Open terminal" : "Not running").when(canOpen, (el) => el.child(svg("mods/openrig/icons/chevron-right.svg").size(12))));
+        .child(n.host ? clip(`On ${n.host}`, 18) : external ? "Runs elsewhere" : canOpen ? "Open terminal" : "Not running").when(canOpen, (el) => el.child(svg("mods/openrig/icons/chevron-right.svg").size(12))));
   }
 
   agents(t) {
@@ -423,6 +575,20 @@ export default class OpenRig extends View {
     if (joined.length) body.push(this.section("Joined from Rex or Herdr · their activity shows in that app", t), box(joined.map(row)));
     if (own.length) body.push(div().mt(10).px(16).py(10).rounded(8).border(1).border_color(t.border).text_size(13.5).text_color(t.dim)
       .child(`OpenRig's own agents · ${own.length} · ${own.every((x) => x.s.key === "stopped") ? "stopped" : "running"}`));
+    const hosts = Object.values(this.remote);
+    if (hosts.length) {
+      const rows = [];
+      for (const h of hosts) {
+        const then = h.at ? `last seen ${ago(h.at)}, ${h.count} agent${h.count === 1 ? "" : "s"} then` : "not seen since this window opened";
+        if (h.down) rows.push(h_flex().id(`host-${h.id}`).px(16).py(12).gap(14).items_center().border_b(1).border_color(t.border)
+          .child(div().flex_none().size(9).rounded_full().bg(h.refused ? t.idle : t.blocked))
+          .child(div().flex_1().min_w(0).text_size(14).text_color(h.refused ? t.muted : t.blocked)
+            .child(h.refused ? `${h.id}: doesn't share its agents with this machine · ${then} (${h.down})` : `${h.id}: not reachable · ${then} (${h.down})`)));
+        else if (!h.nodes.length) rows.push(div().px(16).py(12).border_b(1).border_color(t.border).text_size(14).text_color(t.muted).child(`${h.id}: no agents`));
+        else rows.push(...h.nodes.map((n) => this.agentCard(n, seatState(n, t), null, null, t, false)));
+      }
+      body.push(this.section(`On other machines · read every 30 s, ${ago(this.remoteAt - REMOTE_MS) || "not yet"}`, t), box(rows));
+    }
     return this.page(sub, "Agents", `${nodes.length} agents · ${working} working · click one to open its terminal`, body, t);
   }
 
